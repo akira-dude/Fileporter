@@ -10,7 +10,14 @@ from tkinter.scrolledtext import ScrolledText
 from fileporter_app.app_config import build_connection_config, build_ftp_config, load_settings, save_settings
 from fileporter_app.app_paths import APP_NAME, get_config_path, get_entry_path, get_log_path
 from fileporter_app.models import AppSettings
-from fileporter_app.workflows import check_connection, create_remote_directory, list_remote_directories, prepare_names, upload_files
+from fileporter_app.workflows import (
+    check_connection,
+    create_remote_directory,
+    download_files,
+    list_remote_directories,
+    prepare_names,
+    upload_files,
+)
 
 
 class FilePorterApp:
@@ -116,16 +123,21 @@ class FilePorterApp:
         control_frame = ttk.LabelFrame(self.root, text="Управление и статус", padding=12)
         control_frame.grid(row=2, column=0, sticky="ew", padx=12, pady=6)
         control_frame.columnconfigure(1, weight=1)
-        control_frame.columnconfigure(4, weight=1)
 
         self.prepare_button = ttk.Button(control_frame, text="Исправить имена", command=self.start_prepare_names)
         self.prepare_button.grid(row=0, column=0, padx=(0, 8), pady=4, sticky="w")
 
-        self.start_button = ttk.Button(control_frame, text="Загрузить", command=self.start_upload)
-        self.start_button.grid(row=0, column=1, padx=8, pady=4, sticky="w")
+        actions_frame = ttk.Frame(control_frame)
+        actions_frame.grid(row=0, column=1, sticky="e")
 
-        self.stop_button = ttk.Button(control_frame, text="Остановить", command=self.stop_upload, state="disabled")
-        self.stop_button.grid(row=0, column=2, padx=8, pady=4, sticky="w")
+        self.start_button = ttk.Button(actions_frame, text="Загрузить на FTP", command=self.start_upload)
+        self.start_button.pack(side="left", padx=(0, 8))
+
+        self.download_button = ttk.Button(actions_frame, text="Скачать с FTP", command=self.start_download)
+        self.download_button.pack(side="left", padx=(0, 8))
+
+        self.stop_button = ttk.Button(actions_frame, text="Остановить", command=self.stop_upload, state="disabled")
+        self.stop_button.pack(side="left")
 
         ttk.Label(control_frame, text="Текущий файл").grid(row=1, column=0, sticky="w", pady=4)
         self.current_file_label = ttk.Label(control_frame, textvariable=self.current_file_display_var, anchor="w")
@@ -243,6 +255,7 @@ class FilePorterApp:
             self.remote_folder_button.configure(state="disabled")
             self.prepare_button.configure(state="disabled")
             self.start_button.configure(state="disabled")
+            self.download_button.configure(state="disabled")
             self.stop_button.configure(state="normal")
         else:
             self.check_button.configure(state="normal")
@@ -250,6 +263,7 @@ class FilePorterApp:
             self.remote_folder_button.configure(state="normal")
             self.prepare_button.configure(state="normal")
             self.start_button.configure(state="normal")
+            self.download_button.configure(state="normal")
             self.stop_button.configure(state="disabled")
 
     def create_transfer_config(self):
@@ -410,6 +424,20 @@ class FilePorterApp:
         self.log_from_worker("Запуск загрузки")
         self.start_worker(self.run_upload, config)
 
+    def start_download(self):
+        if self.worker_thread and self.worker_thread.is_alive():
+            return
+        try:
+            config = self.create_transfer_config()
+        except ValueError as error:
+            messagebox.showerror("Ошибка", str(error))
+            return
+
+        self.reset_stats()
+        self.enqueue("connection", value="Ожидание")
+        self.log_from_worker("Запуск скачивания")
+        self.start_worker(self.run_download, config)
+
     def run_connection_check(self, config):
         try:
             if check_connection(config, self.log_from_worker, self.stop_event):
@@ -484,6 +512,35 @@ class FilePorterApp:
             else:
                 self.enqueue("connection", value="Завершено", connected=True)
                 self.log_from_worker("Загрузка завершена")
+                if config.log_file.exists():
+                    self.log_from_worker(f"Лог ошибок: {config.log_file}")
+        except Exception as error:
+            self.enqueue("connection", value="Ошибка", connected=False)
+            self.enqueue("error", message=str(error))
+        finally:
+            self.enqueue("running", value=False)
+
+    def run_download(self, config):
+        try:
+            self.enqueue("connection", value="Скачивание", connected=True)
+            stats = download_files(
+                config,
+                self.log_from_worker,
+                lambda value: self.enqueue("current_file", value=value),
+                lambda current_stats, processed=0: self.enqueue_stats(current_stats, processed),
+                self.stop_event,
+            )
+
+            if self.stop_event.is_set():
+                self.reset_stats()
+                self.enqueue("connection", value="Остановлено", connected=False)
+                self.log_from_worker("Скачивание остановлено")
+            elif stats.total == 0:
+                self.enqueue("connection", value="Нет файлов", connected=True)
+                self.log_from_worker("В выбранной FTP папке нет файлов для скачивания")
+            else:
+                self.enqueue("connection", value="Завершено", connected=True)
+                self.log_from_worker("Скачивание завершено")
                 if config.log_file.exists():
                     self.log_from_worker(f"Лог ошибок: {config.log_file}")
         except Exception as error:

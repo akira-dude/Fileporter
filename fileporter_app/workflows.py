@@ -61,6 +61,40 @@ def upload_files(config, excluded_paths, log_callback, current_file_callback, st
     return stats
 
 
+def download_files(config, log_callback, current_file_callback, stats_callback, stop_event):
+    uploader = FTPUploader(config, log_callback, stop_event)
+
+    try:
+        files = uploader.iter_remote_files(config.remote_folder)
+        stats = UploadStats(total=len(files))
+        stats_callback(stats)
+
+        if stats.total == 0:
+            current_file_callback("-")
+            return stats
+
+        for index, remote_path in enumerate(files, start=1):
+            if stop_event.is_set():
+                break
+
+            current_file_callback(remote_path)
+
+            result = uploader.download_file(remote_path)
+            if result is None:
+                break
+            if result:
+                stats.success += 1
+            else:
+                stats.failed += 1
+
+            stats_callback(stats, index)
+    finally:
+        uploader.disconnect()
+
+    current_file_callback("-")
+    return stats
+
+
 def list_remote_directories(config, remote_dir, log_callback, stop_event):
     uploader = FTPUploader(config, log_callback, stop_event)
     try:

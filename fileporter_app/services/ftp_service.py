@@ -1,5 +1,6 @@
 import posixpath
 import time
+from pathlib import Path
 
 from ftplib import FTP, all_errors
 
@@ -47,6 +48,30 @@ def build_remote_path(local_path, local_root, remote_root):
     relative_path = local_path.relative_to(local_root).as_posix()
     remote_base = remote_root.replace("\\", "/").rstrip("/") or "/"
     return posixpath.join(remote_base, relative_path)
+
+
+def build_local_path(remote_path, remote_root, local_root):
+    relative_path = build_remote_relative_path(remote_path, remote_root)
+    if not relative_path:
+        raise ValueError("Не удалось определить относительный путь файла")
+    return Path(local_root).joinpath(*relative_path.split("/"))
+
+
+def build_remote_relative_path(remote_path, remote_root):
+    normalized_root = normalize_remote_dir(remote_root)
+    normalized_path = normalize_remote_dir(remote_path)
+
+    if normalized_root == "/":
+        return normalized_path.lstrip("/")
+
+    prefix = f"{normalized_root.rstrip('/')}/"
+    if normalized_path.startswith(prefix):
+        return normalized_path[len(prefix) :]
+
+    if normalized_path == normalized_root:
+        return posixpath.basename(normalized_path)
+
+    raise ValueError("Файл находится вне выбранной FTP папки")
 
 
 def normalize_remote_dir(remote_dir):
@@ -131,9 +156,8 @@ class FTPUploader:
             raise ConnectionError("Не удалось установить соединение с FTP")
 
         target_dir = normalize_remote_dir(remote_dir)
-        self.ftp.cwd(target_dir)
-        current_dir = normalize_remote_dir(self.ftp.pwd())
-        directories = self._read_directories()
+        current_dir = self._change_directory(target_dir)
+        directories = [name for name, is_dir in self._read_entries(current_dir) if is_dir]
         return current_dir, directories
 
     def create_directory(self, remote_dir, name):
@@ -152,36 +176,62 @@ class FTPUploader:
         self.ftp.mkd(new_dir_path)
         return new_dir_path
 
-    def _read_directories(self):
+    def iter_remote_files(self, remote_dir):
+        if not self.connect():
+            raise ConnectionError("Не удалось установить соединение с FTP")
+
+        target_dir = normalize_remote_dir(remote_dir)
+        files = []
+        self._collect_remote_files(target_dir, files)
+        return sorted(files, key=str.lower)
+
+    def _collect_remote_files(self, remote_dir, files):
+        if self.stop_event.is_set():
+            return
+
+        for name, is_dir in self._read_entries(remote_dir):
+            full_path = normalize_remote_dir(posixpath.join(remote_dir, name))
+            if is_dir:
+                self._collect_remote_files(full_path, files)
+            else:
+                files.append(full_path)
+
+    def _read_entries(self, remote_dir):
+        self._change_directory(remote_dir)
         try:
-            return self._read_directories_via_mlsd()
+            return self._read_entries_via_mlsd(remote_dir)
         except FTP_LIST_ERRORS:
-            return self._read_directories_via_list()
+            return self._read_entries_via_list(remote_dir)
 
-    def _read_directories_via_mlsd(self):
-        directories = []
+    def _read_entries_via_mlsd(self, remote_dir):
+        entries = []
         for name, facts in self.ftp.mlsd():
-            if facts.get("type") == "dir" and name not in (".", ".."):
-                directories.append(name)
-        return sorted(directories, key=str.lower)
+            entry_type = facts.get("type")
+            if name in (".", "..") or entry_type not in {"dir", "file"}:
+                continue
+            entries.append((name, entry_type == "dir"))
+        return sorted(entries, key=lambda item: (not item[1], item[0].lower()))
 
-    def _read_directories_via_list(self):
+    def _read_entries_via_list(self, remote_dir):
         lines = []
         self.ftp.retrlines("LIST", lines.append)
-        directories = []
+        entries = []
 
         for line in lines:
             parts = line.split(maxsplit=8)
             if len(parts) < 9:
                 continue
-            if not parts[0].startswith("d"):
-                continue
             name = parts[8].strip()
             if name in (".", ".."):
                 continue
-            directories.append(name)
+            entries.append((name, parts[0].startswith("d")))
 
-        return sorted(directories, key=str.lower)
+        return sorted(entries, key=lambda item: (not item[1], item[0].lower()))
+
+    def _change_directory(self, remote_dir):
+        target_dir = normalize_remote_dir(remote_dir)
+        self.ftp.cwd(target_dir)
+        return normalize_remote_dir(self.ftp.pwd())
 
     def upload_file(self, local_path):
         relative_name = local_path.relative_to(self.config.local_folder).as_posix()
@@ -204,6 +254,38 @@ class FTPUploader:
             except FTP_TRANSFER_ERRORS as error:
                 last_error = str(error)
                 self.log(f"Ошибка загрузки {relative_name} (попытка {attempt}/{self.config.max_retries}): {last_error}")
+                self.disconnect()
+                if attempt < self.config.max_retries:
+                    self.log(f"Повтор через {self.config.retry_delay} секунд")
+                    if not wait_with_stop(self.config.retry_delay, self.stop_event):
+                        return None
+
+        if not self.stop_event.is_set():
+            log_failed_file(relative_name, last_error, self.config.log_file)
+            self.log(f"Файл добавлен в лог неудач: {relative_name}")
+
+        return False
+
+    def download_file(self, remote_path):
+        relative_name = build_remote_relative_path(remote_path, self.config.remote_folder)
+        local_path = build_local_path(remote_path, self.config.remote_folder, self.config.local_folder)
+        last_error = ""
+
+        for attempt in range(1, self.config.max_retries + 1):
+            if self.stop_event.is_set():
+                return None
+            try:
+                if not self.connect():
+                    last_error = "Не удалось установить соединение с FTP"
+                    break
+                local_path.parent.mkdir(parents=True, exist_ok=True)
+                with open(local_path, "wb") as file:
+                    self.ftp.retrbinary(f"RETR {normalize_remote_dir(remote_path)}", file.write)
+                self.log(f"Скачан: {relative_name}")
+                return True
+            except FTP_TRANSFER_ERRORS as error:
+                last_error = str(error)
+                self.log(f"Ошибка скачивания {relative_name} (попытка {attempt}/{self.config.max_retries}): {last_error}")
                 self.disconnect()
                 if attempt < self.config.max_retries:
                     self.log(f"Повтор через {self.config.retry_delay} секунд")
