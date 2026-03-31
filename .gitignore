@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
+fileporter.json
+failed_uploads.log
+Thumbs.db
