@@ -3,6 +3,7 @@ import queue
 import threading
 import time
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter.scrolledtext import ScrolledText
 
@@ -32,6 +33,7 @@ class FilePorterApp:
 
         self.connection_var = tk.StringVar(value="Не проверено")
         self.current_file_var = tk.StringVar(value="-")
+        self.current_file_display_var = tk.StringVar(value="-")
         self.total_var = tk.StringVar(value="0")
         self.success_var = tk.StringVar(value="0")
         self.failed_var = tk.StringVar(value="0")
@@ -113,7 +115,8 @@ class FilePorterApp:
     def build_control_frame(self):
         control_frame = ttk.LabelFrame(self.root, text="Управление и статус", padding=12)
         control_frame.grid(row=2, column=0, sticky="ew", padx=12, pady=6)
-        control_frame.columnconfigure(5, weight=1)
+        control_frame.columnconfigure(1, weight=1)
+        control_frame.columnconfigure(4, weight=1)
 
         self.prepare_button = ttk.Button(control_frame, text="Исправить имена", command=self.start_prepare_names)
         self.prepare_button.grid(row=0, column=0, padx=(0, 8), pady=4, sticky="w")
@@ -125,7 +128,9 @@ class FilePorterApp:
         self.stop_button.grid(row=0, column=2, padx=8, pady=4, sticky="w")
 
         ttk.Label(control_frame, text="Текущий файл").grid(row=1, column=0, sticky="w", pady=4)
-        ttk.Label(control_frame, textvariable=self.current_file_var).grid(row=1, column=1, columnspan=4, sticky="w", pady=4)
+        self.current_file_label = ttk.Label(control_frame, textvariable=self.current_file_display_var, anchor="w")
+        self.current_file_label.grid(row=1, column=1, columnspan=4, sticky="ew", pady=4)
+        self.current_file_label.bind("<Configure>", self.update_current_file_display)
 
         ttk.Label(control_frame, text="Всего").grid(row=2, column=0, sticky="w", pady=4)
         ttk.Label(control_frame, textvariable=self.total_var).grid(row=2, column=1, sticky="w", pady=4)
@@ -261,7 +266,7 @@ class FilePorterApp:
         self.failed_var.set("0")
         self.remaining_var.set("0")
         self.progress_var.set(0)
-        self.current_file_var.set("-")
+        self.set_current_file("-")
 
     def enqueue(self, event_type, **payload):
         self.message_queue.put({"type": event_type, **payload})
@@ -280,35 +285,84 @@ class FilePorterApp:
         )
 
     def process_queue(self):
-        while True:
-            try:
-                event = self.message_queue.get_nowait()
-            except queue.Empty:
-                break
+        try:
+            while True:
+                try:
+                    event = self.message_queue.get_nowait()
+                except queue.Empty:
+                    break
 
-            event_type = event["type"]
+                event_type = event["type"]
 
-            if event_type == "log":
-                self.append_log(event["message"])
-            elif event_type == "connection":
-                self.set_connection_status(event["value"], event.get("connected"))
-            elif event_type == "current_file":
-                self.current_file_var.set(event["value"])
-            elif event_type == "stats":
-                self.total_var.set(str(event["total"]))
-                self.success_var.set(str(event["success"]))
-                self.failed_var.set(str(event["failed"]))
-                self.remaining_var.set(str(event["remaining"]))
-                self.progress_var.set(event["progress"])
-            elif event_type == "running":
-                self.set_running_state(event["value"])
-            elif event_type == "error":
-                messagebox.showerror("Ошибка", event["message"])
-
-        self.root.after(100, self.process_queue)
+                if event_type == "log":
+                    self.append_log(event["message"])
+                elif event_type == "connection":
+                    self.set_connection_status(event["value"], event.get("connected"))
+                elif event_type == "current_file":
+                    self.set_current_file(event["value"])
+                elif event_type == "stats":
+                    self.total_var.set(str(event["total"]))
+                    self.success_var.set(str(event["success"]))
+                    self.failed_var.set(str(event["failed"]))
+                    self.remaining_var.set(str(event["remaining"]))
+                    self.progress_var.set(event["progress"])
+                elif event_type == "running":
+                    self.set_running_state(event["value"])
+                elif event_type == "error":
+                    messagebox.showerror("Ошибка", event["message"])
+        finally:
+            self.root.after(100, self.process_queue)
 
     def log_from_worker(self, message):
         self.enqueue("log", message=message)
+
+    def set_current_file(self, value):
+        self.current_file_var.set(value)
+        try:
+            self.update_current_file_display()
+        except Exception:
+            self.current_file_display_var.set(self.get_current_file_name(value))
+
+    def update_current_file_display(self, _event=None):
+        file_name = self.get_current_file_name(self.current_file_var.get())
+        max_width = self.current_file_label.winfo_width() if hasattr(self, "current_file_label") else 0
+        self.current_file_display_var.set(self.truncate_text(file_name, max_width))
+
+    def get_current_file_name(self, value):
+        text = str(value).strip()
+        if not text or text == "-":
+            return "-"
+        normalized = text.replace("\\", "/").rstrip("/")
+        return posixpath.basename(normalized) or normalized
+
+    def truncate_text(self, text, max_width):
+        if text == "-":
+            return text
+
+        if not hasattr(self, "current_file_label"):
+            return text
+
+        font_name = self.current_file_label.cget("font") or "TkDefaultFont"
+        label_font = tkfont.nametofont(font_name)
+        available_width = max(max_width - 8, 0)
+        if available_width <= 0 or label_font.measure(text) <= available_width:
+            return text
+
+        ellipsis = "..."
+        ellipsis_width = label_font.measure(ellipsis)
+        if ellipsis_width >= available_width:
+            return ellipsis
+
+        result = []
+        current_width = 0
+        for char in text:
+            char_width = label_font.measure(char)
+            if current_width + char_width + ellipsis_width > available_width:
+                break
+            result.append(char)
+            current_width += char_width
+
+        return "".join(result).rstrip() + ellipsis
 
     def start_worker(self, target, config):
         self.stop_event = threading.Event()
@@ -367,66 +421,76 @@ class FilePorterApp:
             self.enqueue("running", value=False)
 
     def run_prepare_names(self, config):
-        result = prepare_names(
-            config,
-            self.build_excluded_paths(),
-            self.log_from_worker,
-            lambda value: self.enqueue("current_file", value=value),
-            self.stop_event,
-        )
+        try:
+            result = prepare_names(
+                config,
+                self.build_excluded_paths(),
+                self.log_from_worker,
+                lambda value: self.enqueue("current_file", value=value),
+                self.stop_event,
+            )
 
-        if self.stop_event.is_set():
-            self.enqueue("connection", value="Остановлено")
-            self.log_from_worker("Исправление имен остановлено")
-        elif result.failed > 0:
-            self.enqueue("connection", value="Подготовлено с ошибками")
-        else:
-            self.enqueue("connection", value="Подготовлено")
-
-        self.enqueue("running", value=False)
+            if self.stop_event.is_set():
+                self.reset_stats()
+                self.enqueue("connection", value="Остановлено")
+                self.log_from_worker("Исправление имен остановлено")
+            elif result.failed > 0:
+                self.enqueue("connection", value="Подготовлено с ошибками")
+            else:
+                self.enqueue("connection", value="Подготовлено")
+        except Exception as error:
+            self.enqueue("connection", value="Ошибка")
+            self.enqueue("error", message=str(error))
+        finally:
+            self.enqueue("running", value=False)
 
     def run_upload(self, config):
-        self.enqueue("connection", value="Подготовка")
-        preparation_result = prepare_names(
-            config,
-            self.build_excluded_paths(),
-            self.log_from_worker,
-            lambda value: self.enqueue("current_file", value=value),
-            self.stop_event,
-        )
+        try:
+            self.enqueue("connection", value="Подготовка")
+            preparation_result = prepare_names(
+                config,
+                self.build_excluded_paths(),
+                self.log_from_worker,
+                lambda value: self.enqueue("current_file", value=value),
+                self.stop_event,
+            )
 
-        if self.stop_event.is_set():
-            self.enqueue("connection", value="Остановлено")
-            self.log_from_worker("Подготовка и загрузка остановлены")
+            if self.stop_event.is_set():
+                self.reset_stats()
+                self.enqueue("connection", value="Остановлено", connected=False)
+                self.log_from_worker("Подготовка и загрузка остановлены")
+                return
+
+            if preparation_result.failed > 0:
+                self.log_from_worker("Продолжаю загрузку, несмотря на ошибки исправления имен")
+
+            self.enqueue("connection", value="Загрузка", connected=True)
+            stats = upload_files(
+                config,
+                self.build_excluded_paths(),
+                self.log_from_worker,
+                lambda value: self.enqueue("current_file", value=value),
+                lambda current_stats, processed=0: self.enqueue_stats(current_stats, processed),
+                self.stop_event,
+            )
+
+            if self.stop_event.is_set():
+                self.reset_stats()
+                self.enqueue("connection", value="Остановлено", connected=False)
+                self.log_from_worker("Загрузка остановлена")
+            elif stats.total == 0:
+                self.enqueue("connection", value="Нет файлов")
+                self.log_from_worker("В выбранной папке нет файлов для загрузки")
+            else:
+                self.enqueue("connection", value="Завершено", connected=True)
+                self.log_from_worker("Загрузка завершена")
+                if config.log_file.exists():
+                    self.log_from_worker(f"Лог ошибок: {config.log_file}")
+        except Exception as error:
+            self.enqueue("connection", value="Ошибка", connected=False)
+            self.enqueue("error", message=str(error))
+        finally:
             self.enqueue("running", value=False)
-            return
-
-        if preparation_result.failed > 0:
-            self.log_from_worker("Продолжаю загрузку, несмотря на ошибки исправления имен")
-
-        self.enqueue("connection", value="Загрузка")
-        stats = upload_files(
-            config,
-            self.build_excluded_paths(),
-            self.log_from_worker,
-            lambda value: self.enqueue("current_file", value=value),
-            lambda current_stats, processed=0: self.enqueue_stats(current_stats, processed),
-            self.stop_event,
-        )
-
-        if self.stop_event.is_set():
-            self.enqueue("connection", value="Остановлено")
-            self.log_from_worker("Загрузка остановлена")
-        elif stats.total == 0:
-            self.enqueue("connection", value="Нет файлов")
-            self.log_from_worker("В выбранной папке нет файлов для загрузки")
-        else:
-            self.enqueue("connection", value="Завершено")
-            self.log_from_worker("Загрузка завершена")
-            if config.log_file.exists():
-                self.log_from_worker(f"Лог ошибок: {config.log_file}")
-
-        self.enqueue("running", value=False)
 
     def open_remote_browser(self, config):
         if self.remote_browser_state is not None:
